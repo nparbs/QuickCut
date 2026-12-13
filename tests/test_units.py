@@ -31,6 +31,29 @@ def test_atempo_chain_multiplies_back():
         assert abs(product - speed) < 1e-9
 
 
+def test_layer_bool_fields_are_parsed_strictly(tmp_path):
+    from quickcut.project import layer_from_dict
+    assert layer_from_dict({"hidden": "false"}, tmp_path).hidden is False
+    assert layer_from_dict({"hidden": 1}, tmp_path).hidden is False
+    assert layer_from_dict({"hidden": True}, tmp_path).hidden is True
+
+
+def test_music_fade_follows_the_music_end_when_not_looping():
+    from quickcut.command import build_filtergraph
+    from quickcut.models import ExportSettings
+    clips = [Clip(_info())]   # 10 s
+    def graph(**kw):
+        s = ExportSettings(music="m.mp3", **kw)
+        return build_filtergraph(clips, s, 1920, 1080, "30", music_input=1)
+    short = graph(music_loop=False, music_length=4.0)
+    assert "afade=t=out:st=3.000:d=1.000" in short
+    assert "afade=t=out:st=8.000" not in short
+    # Looping music, music longer than the edit, or unknown length: fade at the end of the edit.
+    assert "afade=t=out:st=8.000:d=2.000" in graph(music_loop=True, music_length=4.0)
+    assert "afade=t=out:st=8.000:d=2.000" in graph(music_loop=False, music_length=30.0)
+    assert "afade=t=out:st=8.000:d=2.000" in graph(music_loop=False)
+
+
 def test_rotation_swaps_output_frame():
     from quickcut.models import ExportSettings
     clip = Clip(_info(), rotate=90)

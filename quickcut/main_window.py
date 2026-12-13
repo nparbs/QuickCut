@@ -29,7 +29,7 @@ from .command import (
 from .config import app_settings, autosave_path
 from .export_panel import FORMATS, ExportPanel
 from .exporter import ExportRunner
-from .ffmpeg import ENCODERS, FFmpegError, Tools, detect_encoders, probe
+from .ffmpeg import ENCODERS, FFmpegError, Tools, detect_encoders, probe, probe_duration
 from .framing import MAX_ZOOM, MIN_ZOOM, clamp_pan, clip_zoom, fit_zoom
 from .jobs import DONE, FAILED, Job, JobQueue, JobsPanel
 from .media_cache import MediaCache
@@ -37,7 +37,7 @@ from .layers_panel import LayersPanel
 from .models import Clip, ExportSettings, Layer, Overlay
 from .overlays import layers_from_old_settings, render_layer
 from .player_view import PlayerView
-from .preview_dialog import PreviewDialog
+from .preview_dialog import PreviewDialog, sweep_preview_files
 from .split_dialog import CURRENT, MAX_PARTS, PARTS_INDEX, SplitDialog, part_filename, write_parts_index
 from .project import (
     PROJECT_EXT, apply_clip_fields, autosave_origin, load_layers, load_project, save_project,
@@ -131,6 +131,7 @@ class MainWindow(QMainWindow):
         self._current: int | None = None
         self._pending_seek: float | None = None
         self._encoders = []
+        self._encoders_checked = False
         self.project_path: str | None = None
         self._dirty = False
         self._undo: list[tuple] = []
@@ -580,13 +581,15 @@ class MainWindow(QMainWindow):
         if self._closing:
             return
         self._encoders = encoders
+        self._encoders_checked = True
         self.panel.set_encoders(encoders)
         self._idle_status()
-        if not encoders:
-            QMessageBox.warning(self, "QuickCut", "This FFmpeg build has no H.264, HEVC, AV1 or VP9 encoders.")
 
     def _idle_status(self):
         if self.queue.current is not None:
+            return
+        if self._encoders_checked and not self._encoders:
+            self.panel.status.setText("Couldn't detect encoders, using software (libx264)")
             return
         gpu = sorted({e.label.split(" (")[0] for e in self._encoders if e.hardware})
         self.panel.status.setText(f"GPU encoding available: {', '.join(gpu)}" if gpu
@@ -1159,7 +1162,14 @@ class MainWindow(QMainWindow):
         origin = autosave_origin(path)
         if not self.open_project(path, confirm=False, recovered=True):
             return
-        self.project_path = origin
+        if self.clips and origin:
+            self.project_path = origin
+        else:
+            # Nothing loaded: binding the original path would let Save overwrite it with an empty project.
+            self.project_path = None
+            if origin:
+                QMessageBox.warning(self, "QuickCut", "The recovered edit couldn't load any of its clips. "
+                                    f"Your original project file was left untouched:\n{origin}")
         self._set_dirty()
 
     def _set_dirty(self, dirty: bool = True):
@@ -1414,13 +1424,17 @@ class MainWindow(QMainWindow):
 
     # == export ====================================================================================
 
+    def _encoders_pending(self, panel: ExportPanel) -> bool:
+        """True while encoder detection is still running. If it finished empty, exports use libx264."""
+        return (panel.kind == "video" and panel.mode.currentData() != "copy"
+                and not panel.encoder.currentData() and not self._encoders_checked)
+
     def _check_ready(self) -> list[Clip] | None:
         clips = self._ordered()
         if not clips:
             QMessageBox.information(self, "QuickCut", "Add at least one video first.")
             return None
-        if self.panel.kind == "video" and self.panel.mode.currentData() != "copy" \
-                and not self.panel.encoder.currentData():
+        if self._encoders_pending(self.panel):
             QMessageBox.information(self, "QuickCut", "Still checking encoders, try again in a moment.")
             return None
         return clips
@@ -1428,6 +1442,8 @@ class MainWindow(QMainWindow):
     def _plan_with_overlays(self, clips: list[Clip], s: ExportSettings,
                             layer_offset: float = 0.0) -> tuple[ExportPlan, str | None]:
         """Build the plan, rendering the layers at the final frame size first."""
+        if s.music and not s.music_loop and s.music_length is None:
+            s = replace(s, music_length=probe_duration(self.tools, s.music))
         plan = build_plan(self.tools.ffmpeg, clips, s)
         layers = [layer for layer in self.layers if not layer.hidden and not layer.empty]
         if s.mode == "copy" or output_kind(s.output) == "audio" or not layers:
@@ -1562,7 +1578,7 @@ class MainWindow(QMainWindow):
         q.setValue("split/max_parts", dialog.part_limit())
         q.setValue("split/preset", preset)
         panel = self._panel_for(preset)
-        if panel.kind == "video" and panel.mode.currentData() != "copy" and not panel.encoder.currentData():
+        if self._encoders_pending(panel):
             QMessageBox.information(self, "QuickCut", "Still checking encoders, try again in a moment.")
             return
         start = self.qsettings.value("dirs/save", str(Path(clips[0].info.path).parent))
@@ -1596,10 +1612,12 @@ class MainWindow(QMainWindow):
                     part_into = (clip.end - part.end) / clip.speed if clip.reverse else (part.start - clip.start) / clip.speed
                     part_settings = replace(s_panel, output=str(path))
                     planned.append(self._plan_with_overlays([part], part_settings, layer_offset=clip_offset + part_into))
-            except ValueError as exc:
+            except Exception as exc:
                 for _plan, tdir in planned:
                     if tdir:
                         shutil.rmtree(tdir, ignore_errors=True)
+                if not isinstance(exc, ValueError):
+                    raise
                 QMessageBox.warning(self, "QuickCut", str(exc))
                 break
             try:
@@ -1650,6 +1668,8 @@ class MainWindow(QMainWindow):
             return
         if sum(j.status == DONE for j in self.queue.jobs) > 1:
             self.statusBar().showMessage("All exports finished", 8000)
+            return
+        if self._closing:
             return
         box = QMessageBox(self)
         box.setWindowTitle("Export finished")
@@ -1806,16 +1826,17 @@ class MainWindow(QMainWindow):
         self._clear_autosave()
         self.queue.cancel_all()
         self.queue.wait_for_stop(3000)
-        if self._preview_runner:
-            self._preview_runner.cancel()
-            self._preview_runner.wait_for_stop(3000)
+        r = self._preview_runner  # the done callback may set the attribute to None
+        if r:
+            r.cancel()
+            r.wait_for_stop(3000)
             self._preview_runner = None
         if self._preview_temp_dir:
             shutil.rmtree(self._preview_temp_dir, ignore_errors=True)
             self._preview_temp_dir = None
-        if isinstance(PreviewDialog, type):
-            for dlg in self.findChildren(PreviewDialog):
-                dlg.close()
+        for dlg in self.findChildren(PreviewDialog):
+            dlg.close()
+        sweep_preview_files()
         if self._scratch_panel is not None:
             self._scratch_panel.deleteLater()
             self._scratch_panel = None

@@ -1,12 +1,36 @@
 """Plays a quick render of the whole edit."""
 from __future__ import annotations
 
+import glob
 import os
+import tempfile
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QVBoxLayout
+
+
+def _remove_with_retries(path: str, attempts: int = 6, delay_ms: int = 400):
+    """The player can hold the file a moment after stop(); retry a few times before giving up."""
+    try:
+        os.remove(path)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    if attempts > 1:
+        QTimer.singleShot(delay_ms, lambda: _remove_with_retries(path, attempts - 1, delay_ms))
+
+
+def sweep_preview_files():
+    """On shutdown, delete this process's leftover quickcut_preview_*.mp4 files from the temp dir."""
+    for p in glob.glob(os.path.join(tempfile.gettempdir(), f"quickcut_preview_{os.getpid()}_*.mp4")):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
 
 class PreviewDialog(QDialog):
@@ -73,13 +97,5 @@ class PreviewDialog(QDialog):
     def closeEvent(self, e):
         self.player.stop()
         self.player.setSource(QUrl())
-        try:
-            os.remove(self.path)
-        except OSError:
-            def _remove_later(p=self.path):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            QTimer.singleShot(400, _remove_later)
+        _remove_with_retries(self.path)
         super().closeEvent(e)

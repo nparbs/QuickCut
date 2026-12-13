@@ -142,6 +142,7 @@ class ExportSettings:
     music: str | None = None
     music_volume: float = 0.5
     music_loop: bool = True
+    music_length: float | None = None   # seconds; only used to place the fade when not looping
     crossfade: float = 0.0          # seconds; 0 joins clips with hard cuts
     transition: str = "fade"        # any xfade transition
     fade_in: float = 0.0

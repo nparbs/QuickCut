@@ -350,8 +350,20 @@ def test_project_roundtrip(win, media, monkeypatch):
 
 def test_preview_render(win, media, monkeypatch):
     shown = []
-    monkeypatch.setattr(mw, "PreviewDialog", lambda path, parent: type(
-        "D", (), {"show": lambda self: shown.append(path)})())
+    from PySide6.QtCore import QObject
+
+    class FakeDialog(QObject):
+        def __init__(self, path, parent):
+            super().__init__(parent)
+            self.path = path
+
+        def show(self):
+            shown.append(self.path)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mw, "PreviewDialog", FakeDialog)
     win.add_files([media["a"], media["b"]])
     win.panel.set_state({"transition_on": True, "format": ".mp4", "mode": "size"})
     win.layers_panel.add_text()
@@ -554,6 +566,64 @@ def test_failed_recovery_does_not_bind_origin_project(win, monkeypatch):
         os.remove(autosave)
 
 
+def ep_encoders():
+    from quickcut.ffmpeg import ENCODERS
+    return [ENCODERS["libx264"], ENCODERS["libx265"]]
+
+
+def test_recovery_with_no_loadable_clips_leaves_original_alone(win, tmp_path, monkeypatch):
+    import json
+    original = tmp_path / "real.qcut"
+    original.write_text("precious", encoding="utf-8")
+    autosave = mw.autosave_path()
+    with open(autosave, "w", encoding="utf-8") as f:
+        json.dump({"app": "QuickCut", "format": 1, "autosave_of": str(original),
+                   "clips": [{"path": str(tmp_path / "gone.mp4")}], "export": {}}, f)
+    warned = []
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: warned.append(a[2])))
+    win.offer_recovery()
+    assert not win.clips and win.project_path is None
+    assert any("untouched" in m for m in warned)
+    assert original.read_text(encoding="utf-8") == "precious"
+    if os.path.exists(autosave):
+        os.remove(autosave)
+
+
+def test_encoder_detection_failure_falls_back_to_software(win):
+    win._encoders_checked = False
+    win._encoders_ready([])
+    assert "libx264" in win.panel.status.text()
+    assert not win._encoders_pending(win.panel)
+    win.panel.encoder.clear()
+    assert not win._encoders_pending(win.panel)   # export proceeds with the libx264 fallback
+    win._encoders_checked = False
+    assert win._encoders_pending(win.panel)       # still detecting: asks to wait
+
+
+def test_resize_drag_past_centre_does_not_collapse_size(app):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+    from quickcut.models import Layer
+    from quickcut.player_view import PlayerView
+    view = PlayerView()
+    view.resize(640, 360)
+    view.show()
+    layer = Layer("text", text="Hi", x=0.5, y=0.5, size=20.0)
+    view.set_frame((1280, 720), (1280, 720), "pad")
+    view.set_layers([layer], 0)
+    app.processEvents()
+    c = QPointF(640, 360)
+    view._drag = {"kind": "resize", "i": 0, "start": QPointF(740, 400), "size": 20.0,
+                  "centre": c, "dist": 100.0}
+    p = view.mapFromScene(QPointF(540, 300))   # up-left of the centre, distance ~116
+    ev = QMouseEvent(QEvent.MouseMove, QPointF(p), QPointF(p), Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+    view.mouseMoveEvent(ev)
+    assert layer.size > 20.0
+    view._drag = None
+    view.close()
+
+
 def test_export_panel_wav_fps_and_saved_encoder(app):
     p = ep.ExportPanel()
     p.show()
@@ -568,6 +638,8 @@ def test_export_panel_wav_fps_and_saved_encoder(app):
     p2.set_state({"format": ".mp4", "codec": "h264", "encoder": "libx264"})
     p2.format.setCurrentIndex(1)
     assert p2._saved_choice.get("encoder") == "libx264"
+    p2.set_encoders(TOOLS and ep_encoders())
+    assert p2.encoder.currentData() == "libx264"
 
 
 def test_player_view_hidden_layer_wheel_switch_and_pan_wiggle(app):

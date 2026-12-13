@@ -455,11 +455,15 @@ def build_filtergraph(clips: list[Clip], s: ExportSettings, w: int, h: int, fps:
             parts.append(f"[{cur}]volume={s.volume:.2f}[avol]")
             cur = "avol"
         if s.music and music_input is not None:
-            fade = min(2.0, duration / 4)
+            # A music track that ends before the edit fades where it ends, not into the silence after.
+            music_end = duration
+            if not s.music_loop and s.music_length and 0 < s.music_length < duration:
+                music_end = s.music_length
+            fade = min(2.0, music_end / 4)
             parts.append(f"[{music_input}:a:0]aresample={SAMPLE_RATE},{AUDIO_FORMAT},"
-                         f"asetpts=PTS-STARTPTS,volume={s.music_volume:.2f},apad,"
-                         f"atrim=duration={duration:.3f},"
-                         f"afade=t=out:st={max(0.0, duration - fade):.3f}:d={fade:.3f}[am]")
+                         f"asetpts=PTS-STARTPTS,volume={s.music_volume:.2f},"
+                         f"afade=t=out:st={max(0.0, music_end - fade):.3f}:d={fade:.3f},apad,"
+                         f"atrim=duration={duration:.3f}[am]")
             if cur:
                 parts.append(f"[{cur}][am]amix=inputs=2:duration=first:dropout_transition=0:"
                              f"normalize=0[amx]")

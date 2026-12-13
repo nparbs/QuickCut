@@ -418,11 +418,8 @@ class PlayerView(QGraphicsView):
                 return
             layer = self._layers[d["i"]]
             dx, dy = pos.x() - d["centre"].x(), pos.y() - d["centre"].y()
-            if dx <= 0 and dy <= 0:
-                layer.size = 1.0
-            else:
-                dist = max(1.0, math.hypot(dx, dy))
-                layer.size = min(100.0, max(1.0, d["size"] * dist / d["dist"]))
+            dist = max(1.0, math.hypot(dx, dy))
+            layer.size = min(100.0, max(1.0, d["size"] * dist / d["dist"]))
             self._render_layer(d["i"])
             self._place_selection()
             self.layerEdited.emit(d["i"], layer.x, layer.y, layer.size, False)

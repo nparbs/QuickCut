@@ -139,6 +139,17 @@ def probe(tools: Tools, path: str) -> MediaInfo:
     )
 
 
+def probe_duration(tools: Tools, path: str) -> float | None:
+    """Length in seconds of any media file, or None if it can't be read."""
+    try:
+        result = _run([tools.ffprobe, "-v", "error", "-show_entries", "format=duration",
+                       "-of", "default=nw=1:nk=1", path])
+        val = float(result.stdout.strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return val if result.returncode == 0 and math.isfinite(val) and val > 0 else None
+
+
 @dataclass(frozen=True)
 class Encoder:
     name: str      # ffmpeg encoder name

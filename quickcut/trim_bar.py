@@ -16,7 +16,6 @@ class TrimBar(QWidget):
     startChanged = Signal(float)
     endChanged = Signal(float)
     seekRequested = Signal(float)
-    dragFinished = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -136,8 +135,6 @@ class TrimBar(QWidget):
             self.setCursor(Qt.SizeHorCursor if self._handle_at(x) else Qt.PointingHandCursor)
 
     def mouseReleaseEvent(self, _):
-        if self._drag in ("start", "end"):
-            self.dragFinished.emit()
         self._drag = None
 
     def _drag_to(self, x: float):

@@ -60,7 +60,11 @@ def layer_from_dict(entry: dict, project_dir: Path) -> Layer:
     for key, value in entry.items():
         if key in LAYER_FIELDS and value is not None:
             target = type(getattr(layer, key))
-            if target is not bool and isinstance(value, bool):
+            if target is bool:
+                if isinstance(value, bool):
+                    setattr(layer, key, value)
+                continue  # anything else ("false", 0, ...) keeps the default
+            if isinstance(value, bool):
                 continue
             try:
                 converted = target(value)
