@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QSlider, QStyle, QVBoxLayout
@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QSlider
 class PreviewDialog(QDialog):
     def __init__(self, path: str, parent=None):
         super().__init__(parent)
+        self.setAttribute(Qt.WA_DeleteOnClose)
         self.path = path
         self.setWindowTitle("Preview of the full edit (low resolution)")
         self.resize(960, 600)
@@ -75,5 +76,10 @@ class PreviewDialog(QDialog):
         try:
             os.remove(self.path)
         except OSError:
-            pass
+            def _remove_later(p=self.path):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            QTimer.singleShot(400, _remove_later)
         super().closeEvent(e)

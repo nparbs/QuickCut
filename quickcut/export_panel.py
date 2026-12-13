@@ -7,6 +7,7 @@ go through get_state()/set_state().
 from __future__ import annotations
 
 import json
+import math
 
 from PySide6.QtCore import QSettings, Qt, Signal
 from PySide6.QtWidgets import (
@@ -387,6 +388,8 @@ class ExportPanel(QWidget):
                 if key in ("codec", "encoder") and not self._encoders:
                     if value:
                         self._saved_choice[key] = value
+                    elif key == "codec":
+                        self._saved_choice.pop("encoder", None)
                     continue
                 if isinstance(w, QComboBox):
                     if w.isEditable():
@@ -407,6 +410,8 @@ class ExportPanel(QWidget):
                     w.set_path(str(value or ""))
                 elif isinstance(w, ColorButton):
                     w.set_color(str(value))
+            if not self._encoders and "codec" in state and "encoder" not in state:
+                self._saved_choice.pop("encoder", None)
         finally:
             self._applying = False
         self._changed()
@@ -514,9 +519,11 @@ class ExportPanel(QWidget):
         self._fill_encoders()
 
     def _fill_encoders(self):
-        previous = self._saved_choice.pop("encoder", None) or self.encoder.currentData()
         if self._encoders:
+            previous = self._saved_choice.pop("encoder", None) or self.encoder.currentData()
             self._saved_choice.pop("codec", None)
+        else:
+            previous = self._saved_choice.get("encoder") or self.encoder.currentData()
         self.codec.setToolTip(CODEC_TIPS.get(self.codec.currentData() or "", ""))
         self.encoder.blockSignals(True)
         self.encoder.clear()
@@ -542,13 +549,13 @@ class ExportPanel(QWidget):
 
     def _fps_value(self) -> str | None:
         text = self.fps.currentText().strip()
-        if not text or text == FPS_CHOICES[0]:
+        if not text or text == FPS_CHOICES[0] or "_" in text:
             return None
         try:
             value = float(text)
         except ValueError:
             return None
-        return text if 1 <= value <= 240 else None
+        return text if math.isfinite(value) and 1 <= value <= 240 else None
 
     def _changed(self, *_):
         if self._applying:
@@ -601,7 +608,7 @@ class ExportPanel(QWidget):
         self.volume_row.setEnabled(not self.mute.isChecked() and not copy)
         self.normalize.setEnabled(has_track and not copy)
         self.audio_bitrate.setEnabled(has_track and not copy)
-        self.audio_bitrate.setVisible(self.extension != ".wav")
+        self.sec_audio.set_row_visible(self.audio_bitrate, self.extension != ".wav")
         self.transition.setEnabled(self.transition_on.isChecked())
         self.crossfade.setEnabled(self.transition_on.isChecked())
         self.preview_btn.setEnabled(kind != "audio")

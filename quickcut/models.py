@@ -17,6 +17,7 @@ class MediaInfo:
     size_bytes: int
     audio_codec: str = ""
     hdr: bool = False
+    audio_codecs: tuple[str, ...] = ()
 
     @property
     def name(self) -> str:

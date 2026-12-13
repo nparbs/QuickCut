@@ -8,14 +8,17 @@ re-encoded to H.264 + AAC, on the GPU when one is available.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
-from .command import ExportPlan, RateControl, encoder_args
+from .command import TONEMAP, ExportPlan, RateControl, encoder_args
 from .exporter import ExportRunner
 from .ffmpeg import ENCODERS, Encoder, FFmpegError, Tools, detect_encoders, probe
 from .models import MediaInfo
@@ -38,16 +41,24 @@ def output_path(source: str) -> str:
     return str(out)
 
 
+def _audio_codecs(info: MediaInfo) -> tuple[str, ...]:
+    if info.audio_codecs:
+        return info.audio_codecs
+    return (info.audio_codec,) if info.has_audio else ()
+
+
 def describe(info: MediaInfo) -> str:
     """What the conversion will do, shown under the file name."""
-    if info.video_codec in COPY_VIDEO and (not info.has_audio or info.audio_codec in COPY_AUDIO):
+    codecs = _audio_codecs(info)
+    if info.video_codec in COPY_VIDEO and (not info.has_audio or (codecs and all(c in COPY_AUDIO for c in codecs))):
         return "copying (no quality loss)"
     if info.video_codec in COPY_VIDEO:
         return "copying video, converting audio"
     return "converting to H.264"
 
 
-def build_convert_plan(ffmpeg: str, info: MediaInfo, output: str, encoder: Encoder | None) -> ExportPlan:
+def build_convert_plan(ffmpeg: str, info: MediaInfo, output: str, encoder: Encoder | None,
+                       fallback_encoder: Encoder | None = ENCODERS["libx264"]) -> ExportPlan:
     """One ffmpeg pass: copy what MP4 can hold, re-encode the rest. `encoder` is only used
     (and only needed) when the video has to be re-encoded."""
     copy_video = info.video_codec in COPY_VIDEO
@@ -62,16 +73,29 @@ def build_convert_plan(ffmpeg: str, info: MediaInfo, output: str, encoder: Encod
     else:
         if encoder is None:
             raise ValueError("re-encoding needs an encoder")
-        # Odd sizes break 4:2:0 encoders.
-        cmd += ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p"]
+        # Odd sizes break 4:2:0 encoders; HDR sources need tonemapping before converting to SDR yuv420p.
+        vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        if info.hdr:
+            vf = f"{TONEMAP},{vf}"
+        cmd += ["-vf", vf, "-pix_fmt", "yuv420p"]
         cmd += encoder_args(encoder, RateControl("quality", REENCODE_QUALITY), "balanced")
     if info.has_audio:
-        cmd += ["-c:a", "copy"] if info.audio_codec in COPY_AUDIO else ["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k"]
+        codecs = _audio_codecs(info)
+        if codecs and all(c in COPY_AUDIO for c in codecs):
+            cmd += ["-c:a", "copy"]
+        elif codecs and any(c in COPY_AUDIO for c in codecs):
+            for idx, acodec in enumerate(codecs):
+                if acodec in COPY_AUDIO:
+                    cmd += [f"-c:a:{idx}", "copy"]
+                else:
+                    cmd += [f"-c:a:{idx}", "aac", f"-b:a:{idx}", f"{AUDIO_KBPS}k"]
+        else:
+            cmd += ["-c:a", "aac", "-b:a", f"{AUDIO_KBPS}k"]
     cmd += ["-movflags", "+faststart", output]
     fallback = None
-    if not copy_video and encoder is not None and encoder.hardware:
+    if not copy_video and encoder is not None and encoder.hardware and fallback_encoder is not None:
         # A GPU encoder can refuse an unusual file; redo it on the CPU.
-        fallback = build_convert_plan(ffmpeg, info, output, ENCODERS["libx264"])
+        fallback = build_convert_plan(ffmpeg, info, output, fallback_encoder, fallback_encoder=None)
     return ExportPlan([cmd], info.duration, info.width, info.height, info.fps, output, None,
                       AUDIO_KBPS, pass_durations=[info.duration], fallback=fallback)
 
@@ -111,10 +135,21 @@ class ConvertWindow(QWidget):
         self.done = 0
         self.runner: ExportRunner | None = None
         self._busy = False          # probing a file (events still run, so guard re-entry)
+        self._closed = False
         self._encoder: Encoder | None = None
         self._encoder_checked = False
+        self._has_libx264 = True
 
         self.list_layout = QVBoxLayout()
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        list_container = QWidget()
+        list_container.setLayout(self.list_layout)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setMaximumHeight(480)
+        scroll.setWidget(list_container)
         self.summary = QLabel("")
         self.open_btn = QPushButton("Show in folder")
         self.open_btn.setEnabled(False)
@@ -126,8 +161,7 @@ class ConvertWindow(QWidget):
         buttons.addWidget(self.open_btn)
         buttons.addWidget(self.cancel_btn)
         lay = QVBoxLayout(self)
-        lay.addLayout(self.list_layout)
-        lay.addStretch(1)
+        lay.addWidget(scroll, 1)
         lay.addLayout(buttons)
         self._close_timer = QTimer(self, singleShot=True, interval=CLOSE_AFTER_MS)
         self._close_timer.timeout.connect(self.close)
@@ -154,7 +188,7 @@ class ConvertWindow(QWidget):
             QTimer.singleShot(0, self._next)
 
     def _next(self):
-        if self.runner is not None or self._busy:
+        if self._closed or self.runner is not None or self._busy:
             return
         if not self.pending:
             self._all_done()
@@ -168,21 +202,31 @@ class ConvertWindow(QWidget):
     def _start(self, row: _Row):
         row.status.setText("Reading…")
         QApplication.processEvents()
+        if self._closed:
+            return
         try:
             info = probe(self.tools, row.path)
         except (FFmpegError, OSError, ValueError) as e:
-            self._fail(row, str(e) or "Couldn't read this file.")
+            if not self._closed:
+                self._fail(row, str(e) or "Couldn't read this file.")
+            return
+        if self._closed:
             return
         encoder = None
         if info.video_codec not in COPY_VIDEO:
             row.status.setText("Finding the fastest encoder…")
             QApplication.processEvents()
+            if self._closed:
+                return
             encoder = self._h264_encoder()
+            if self._closed:
+                return
             if encoder is None:
                 self._fail(row, "This FFmpeg has no H.264 encoder.")
                 return
         output = output_path(row.path)
-        plan = build_convert_plan(self.tools.ffmpeg, info, output, encoder)
+        fallback_enc = ENCODERS["libx264"] if self._has_libx264 else None
+        plan = build_convert_plan(self.tools.ffmpeg, info, output, encoder, fallback_encoder=fallback_enc)
         note = describe(info)
         if encoder is not None and encoder.hardware:
             note += f" on the {encoder.label.split(' (')[0]}"
@@ -199,7 +243,9 @@ class ConvertWindow(QWidget):
     def _h264_encoder(self) -> Encoder | None:
         if not self._encoder_checked:
             self._encoder_checked = True
-            self._encoder = next((e for e in detect_encoders(self.tools) if e.codec == "h264"), None)
+            encs = detect_encoders(self.tools)
+            self._has_libx264 = any(e.name == "libx264" for e in encs)
+            self._encoder = next((e for e in encs if e.codec == "h264"), None)
         return self._encoder
 
     def _finished(self, row: _Row, ok: bool, message: str):
@@ -240,8 +286,11 @@ class ConvertWindow(QWidget):
     def _reveal_last(self):
         if not self._last_output:
             return
-        import subprocess
-        subprocess.Popen(["explorer", "/select,", os.path.normpath(self._last_output)])
+        if sys.platform == "win32":
+            import subprocess
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(self._last_output)])
+        else:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(self._last_output).parent)))
 
     # -- window -----------------------------------------------------------------------------------
 
@@ -256,13 +305,12 @@ class ConvertWindow(QWidget):
         super().enterEvent(event)
 
     def closeEvent(self, event):
+        self._closed = True
         self._close_timer.stop()
         self.pending.clear()
         runner = self.runner
         if runner is not None:
             runner.cancel()
             # Wait for ffmpeg to stop so the runner deletes its half-written file before we exit.
-            proc = getattr(runner, "_proc", None)
-            if proc is not None:
-                proc.waitForFinished(3000)
+            runner.wait_for_stop(3000)
         super().closeEvent(event)

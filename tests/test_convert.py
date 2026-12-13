@@ -38,6 +38,21 @@ def test_other_video_is_reencoded_with_cpu_fallback_for_gpu():
     assert "h264_nvenc" in plan.passes[0] and "-c:a" not in plan.passes[0]
     assert plan.fallback is not None and "libx264" in plan.fallback.passes[0]
     assert build_convert_plan("ffmpeg", _info("prores"), "o.mp4", ENCODERS["libx264"]).fallback is None
+    assert build_convert_plan("ffmpeg", _info("prores"), "o.mp4", ENCODERS["h264_nvenc"],
+                              fallback_encoder=None).fallback is None
+
+
+def test_multitrack_audio_and_hdr_tonemap():
+    multi = MediaInfo("m.mkv", 5, 1920, 1080, "30", 30, True, "h264", 0,
+                      audio_codec="aac", audio_codecs=("aac", "pcm_s16le"))
+    assert describe(multi) == "copying video, converting audio"
+    cmd = build_convert_plan("ffmpeg", multi, "m.mp4", None).passes[0]
+    assert "-c:a:0" in cmd and cmd[cmd.index("-c:a:0") + 1] == "copy"
+    assert "-c:a:1" in cmd and cmd[cmd.index("-c:a:1") + 1] == "aac"
+
+    hdr = MediaInfo("hdr.mkv", 5, 1920, 1080, "30", 30, False, "vp9", 0, hdr=True)
+    hdr_cmd = build_convert_plan("ffmpeg", hdr, "hdr.mp4", ENCODERS["libx264"]).passes[0]
+    assert "tonemap" in hdr_cmd[hdr_cmd.index("-vf") + 1]
 
 
 def test_output_name_never_overwrites(tmp_path):

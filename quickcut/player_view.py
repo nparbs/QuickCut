@@ -7,6 +7,8 @@ layers are drawn on top and can be dragged and resized in place.
 """
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
@@ -207,10 +209,18 @@ class PlayerView(QGraphicsView):
         show_blur = framed and self._fit == "blur" and not pix.isNull()
         self.blur_item.setVisible(show_blur)
         if show_blur:
-            k = max(frame.width() / pix.width(), frame.height() / pix.height())
-            self.blur_item.setScale(k)
-            self.blur_item.setPos(frame.center().x() - pix.width() * k / 2,
-                                  frame.center().y() - pix.height() * k / 2)
+            o = self._orient()
+            br = o.mapRect(QRectF(0, 0, pix.width(), pix.height()))
+            k = max(frame.width() / br.width(), frame.height() / br.height())
+            w_s, h_s = br.width() * k, br.height() * k
+            tx = frame.center().x() - w_s / 2
+            ty = frame.center().y() - h_s / 2
+            t = (o * QTransform.fromTranslate(-br.left(), -br.top())
+                 * QTransform.fromScale(k, k)
+                 * QTransform.fromTranslate(tx, ty))
+            self.blur_item.setScale(1.0)
+            self.blur_item.setPos(0, 0)
+            self.blur_item.setTransform(t)
         big = frame.adjusted(-frame.width() * 20, -frame.height() * 20,
                              frame.width() * 20, frame.height() * 20)
         shade = QPainterPath()
@@ -332,16 +342,23 @@ class PlayerView(QGraphicsView):
         fw, fh = self._frame or self._clip_size
         return float(fw), float(fh)
 
+    def _over_handle(self, pos: QPointF) -> bool:
+        if not self.handle.isVisible():
+            return False
+        pad = 4.0 / max(self.transform().m11(), 1e-6)
+        return self.handle.sceneBoundingRect().adjusted(-pad, -pad, pad, pad).contains(pos)
+
     def mousePressEvent(self, e):
         if not self._editable or e.button() != Qt.LeftButton:
             return super().mousePressEvent(e)
         pos = self.mapToScene(e.position().toPoint())
         fw, fh = self._frame_size()
-        if self.handle.isVisible() and self.handle.sceneBoundingRect().adjusted(-4, -4, 4, 4).contains(pos):
+        if self._over_handle(pos):
             layer = self._layers[self._selected]
             rect = self._layer_rect(self._selected)
+            c = rect.center()
             self._drag = {"kind": "resize", "i": self._selected, "start": pos, "size": layer.size,
-                          "centre": rect.center(), "dist": max(4.0, (pos - rect.center()).manhattanLength())}
+                          "centre": c, "dist": max(4.0, math.hypot(pos.x() - c.x(), pos.y() - c.y()))}
             return
         hit = self._layer_at(pos)
         if hit >= 0:
@@ -361,7 +378,7 @@ class PlayerView(QGraphicsView):
             self.layerSelected.emit(-1)
         p = self._placement()
         self._drag = {"kind": "pan", "start": pos, "cx": p.left + p.width / 2, "cy": p.top + p.height / 2,
-                      "zoom": self.resolved_zoom()}
+                      "zoom": self.resolved_zoom(), "moved": False}
         self.thirds.show()
         self.viewport().setCursor(Qt.ClosedHandCursor)
 
@@ -370,8 +387,7 @@ class PlayerView(QGraphicsView):
         d = self._drag
         if d is None:
             if self._editable:
-                over_handle = self.handle.isVisible() and \
-                    self.handle.sceneBoundingRect().adjusted(-4, -4, 4, 4).contains(pos)
+                over_handle = self._over_handle(pos)
                 cursor = Qt.SizeFDiagCursor if over_handle else \
                     (Qt.SizeAllCursor if self._layer_at(pos) >= 0 else Qt.OpenHandCursor)
                 self.viewport().setCursor(cursor)
@@ -383,9 +399,13 @@ class PlayerView(QGraphicsView):
             self._zoom = d["zoom"]
             self._pan = clamp_pan(cw, ch, fw, fh, d["zoom"], (d["cx"] + delta.x()) / fw,
                                   (d["cy"] + delta.y()) / fh)
+            d["moved"] = True
             self._layout()
             self.framingEdited.emit(self._zoom, *self._pan, False)
         elif d["kind"] == "layer":
+            if not 0 <= d["i"] < len(self._layers):
+                self._drag = None
+                return
             layer = self._layers[d["i"]]
             layer.x = min(1.0, max(0.0, d["x"] + delta.x() / fw))
             layer.y = min(1.0, max(0.0, d["y"] + delta.y() / fh))
@@ -393,9 +413,16 @@ class PlayerView(QGraphicsView):
             self._place_selection()
             self.layerEdited.emit(d["i"], layer.x, layer.y, layer.size, False)
         elif d["kind"] == "resize":
+            if not 0 <= d["i"] < len(self._layers):
+                self._drag = None
+                return
             layer = self._layers[d["i"]]
-            dist = max(1.0, (pos - d["centre"]).manhattanLength())
-            layer.size = min(100.0, max(1.0, d["size"] * dist / d["dist"]))
+            dx, dy = pos.x() - d["centre"].x(), pos.y() - d["centre"].y()
+            if dx <= 0 and dy <= 0:
+                layer.size = 1.0
+            else:
+                dist = max(1.0, math.hypot(dx, dy))
+                layer.size = min(100.0, max(1.0, d["size"] * dist / d["dist"]))
             self._render_layer(d["i"])
             self._place_selection()
             self.layerEdited.emit(d["i"], layer.x, layer.y, layer.size, False)
@@ -408,10 +435,10 @@ class PlayerView(QGraphicsView):
         self.thirds.hide()
         self.viewport().setCursor(Qt.OpenHandCursor)
         if d["kind"] == "pan":
-            if (self.mapToScene(e.position().toPoint()) - d["start"]).manhattanLength() > 0:
+            if d.get("moved"):
                 self.framingEdited.emit(self._zoom, *self._pan, True)
             self._fit_view()
-        else:
+        elif 0 <= d["i"] < len(self._layers):
             layer = self._layers[d["i"]]
             self.layerEdited.emit(d["i"], layer.x, layer.y, layer.size, True)
 
@@ -430,7 +457,12 @@ class PlayerView(QGraphicsView):
         pos = self.mapToScene(e.position().toPoint())
         factor = WHEEL_STEP ** steps
         sel = self._selected
-        if 0 <= sel < len(self._layers) and self._layer_rect(sel).contains(pos):
+        over_layer = (0 <= sel < len(self._layers) and not self._layers[sel].hidden
+                      and self._layer_rect(sel).contains(pos))
+        target = "layer" if over_layer else "framing"
+        if self._wheel_target is not None and self._wheel_target != target:
+            self._finish_wheel()
+        if over_layer:
             layer = self._layers[sel]
             layer.size = min(100.0, max(1.0, layer.size * factor))
             self._render_layer(sel)

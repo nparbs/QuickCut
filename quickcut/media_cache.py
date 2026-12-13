@@ -1,7 +1,9 @@
 """Background generation of clip thumbnails, timeline filmstrips and audio waveforms."""
 from __future__ import annotations
 
+import os
 import subprocess
+import threading
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 from PySide6.QtGui import QImage
@@ -13,6 +15,7 @@ FILMSTRIP_FRAMES = 14
 FILMSTRIP_HEIGHT = 54
 THUMB_HEIGHT = 54
 WAVEFORM_SIZE = (1600, 64)
+MAX_CACHE_ENTRIES = 128
 
 
 def _png(args: list[str]) -> QImage:
@@ -75,25 +78,38 @@ class MediaCache(QObject):
         self.tools = tools
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
-        self._images: dict[tuple[str, str], QImage] = {}
-        self._pending: set[tuple[str, str]] = set()
+        self._lock = threading.Lock()
+        self._images: dict[tuple[str, str, float], QImage] = {}
+        self._pending: set[tuple[str, str, float]] = set()
+
+    @staticmethod
+    def _mtime(path: str) -> float:
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0.0
 
     def get(self, kind: str, info: MediaInfo) -> QImage | None:
         """The image if it's ready; otherwise starts making it and returns None."""
-        key = (kind, info.path)
-        if key in self._images:
-            return self._images[key]
-        if key not in self._pending:
+        key = (kind, info.path, self._mtime(info.path))
+        with self._lock:
+            if key in self._images:
+                return self._images[key]
+            if key in self._pending:
+                return None
             self._pending.add(key)
-            maker = {"thumb": make_thumbnail, "strip": make_filmstrip, "wave": make_waveform}[kind]
-            self.pool.start(_Job(lambda: maker(self.tools, info),
-                                 lambda img, key=key: self._done(key, img)))
+        maker = {"thumb": make_thumbnail, "strip": make_filmstrip, "wave": make_waveform}[kind]
+        self.pool.start(_Job(lambda: maker(self.tools, info),
+                             lambda img, key=key: self._done(key, img)))
         return None
 
     def _done(self, key, img: QImage):
         # Called on a worker thread; the signal is queued to the GUI thread.
-        self._images[key] = img
-        self._pending.discard(key)
+        with self._lock:
+            self._images[key] = img
+            while len(self._images) > MAX_CACHE_ENTRIES:
+                self._images.pop(next(iter(self._images)))
+            self._pending.discard(key)
         try:
             self.ready.emit(key[0], key[1], img)
         except RuntimeError:

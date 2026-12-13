@@ -15,7 +15,8 @@ RELEASES_PAGE = f"https://github.com/{REPO}/releases"
 
 
 def parse_version(text: str) -> tuple[int, ...]:
-    return tuple(int(n) for n in re.findall(r"\d+", text)[:3]) or (0,)
+    parts = tuple(int(n) for n in re.findall(r"\d+", text)[:3])
+    return (parts + (0, 0, 0))[:3]
 
 
 def is_newer(latest: str, current: str = __version__) -> bool:
@@ -30,8 +31,12 @@ class UpdateChecker(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.net = QNetworkAccessManager(self)
+        self._checking = False
 
     def check(self):
+        if self._checking:
+            return
+        self._checking = True
         req = QNetworkRequest(QUrl(RELEASES_API))
         req.setRawHeader(b"Accept", b"application/vnd.github+json")
         req.setRawHeader(b"User-Agent", f"QuickCut/{__version__}".encode())
@@ -39,6 +44,7 @@ class UpdateChecker(QObject):
         reply.finished.connect(lambda: self._done(reply))
 
     def _done(self, reply: QNetworkReply):
+        self._checking = False
         reply.deleteLater()
         if reply.error() != QNetworkReply.NoError:
             # 404 just means no release has been published yet.

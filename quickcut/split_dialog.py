@@ -48,7 +48,7 @@ def describe_settings(panel: ExportPanel) -> str:
     """One line on how each part will be compressed with this panel's settings."""
     name = panel.format.currentText()
     if panel.kind == "audio":
-        return f"{name}, {panel.audio_bitrate.currentText()}"
+        return name if panel.extension == ".wav" else f"{name}, {panel.audio_bitrate.currentText()}"
     if panel.kind != "video":
         return f"{name}, {panel.preset.currentText().lower()}"
     mode = panel.mode.currentData()

@@ -20,11 +20,16 @@ def send_to_running(files: list[str], timeout_ms: int = 800, name: str = SERVER_
     sock.connectToServer(name)
     if not sock.waitForConnected(timeout_ms):
         return False
-    sock.write(json.dumps(files).encode("utf-8"))
+    payload = json.dumps(files).encode("utf-8")
+    if sock.write(payload) < 0:
+        sock.abort()
+        return False
     sock.flush()
     sock.waitForBytesWritten(timeout_ms)
     sock.disconnectFromServer()
-    return True
+    if sock.state() != QLocalSocket.UnconnectedState:
+        sock.waitForDisconnected(timeout_ms)
+    return sock.bytesToWrite() == 0
 
 
 class InstanceServer(QObject):
@@ -49,11 +54,16 @@ class InstanceServer(QObject):
         while self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
             buf = bytearray()
+            finished = False
 
             def read(sock=sock, buf=buf):
                 buf.extend(bytes(sock.readAll()))
 
             def done(sock=sock, buf=buf):
+                nonlocal finished
+                if finished:
+                    return
+                finished = True
                 read()
                 try:
                     files = json.loads(buf.decode("utf-8") or "[]")
@@ -64,6 +74,10 @@ class InstanceServer(QObject):
 
             sock.readyRead.connect(read)
             sock.disconnected.connect(done)
+            if sock.bytesAvailable() > 0:
+                read()
+            if sock.state() == QLocalSocket.UnconnectedState:
+                done()
 
 
 def become_primary(files: list[str], name: str = SERVER_NAME) -> InstanceServer | None:

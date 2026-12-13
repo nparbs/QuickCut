@@ -30,6 +30,16 @@ AUDIO_CODECS = {".mp3": "libmp3lame", ".m4a": "aac", ".wav": "pcm_s16le"}
 MP4_LIKE = {".mp4", ".mov", ".m4v", ".m4a"}
 # Codecs each container can hold; anything not listed accepts every codec.
 CONTAINER_CODECS = {".webm": {"vp9", "av1"}, ".mov": {"h264", "hevc"}}
+COPY_VIDEO_CODECS = {
+    ".mp4": {"h264", "hevc", "av1", "vp9", "mpeg4"},
+    ".mov": {"h264", "hevc", "prores", "mpeg4", "mjpeg"},
+    ".webm": {"vp8", "vp9", "av1"},
+}
+COPY_AUDIO_CODECS = {
+    ".mp4": {"aac", "mp3", "ac3", "eac3", "opus", "alac", "mp2"},
+    ".mov": {"aac", "mp3", "alac", "pcm_s16le", "pcm_s24le", "pcm_f32le", "ac3"},
+    ".webm": {"opus", "vorbis"},
+}
 TWO_PASS_FAMILIES = {"x264", "x265", "vpx"}
 PASSLOG = "quickcut2pass"   # relative to the job's working directory
 SAMPLE_RATE = 48000
@@ -178,13 +188,16 @@ def split_into_parts(clip: Clip, seconds: float, start: float = 0.0,
     left over; `max_parts` > 0 stops after that many pieces.
     """
     length = clip.out_length
-    if seconds <= 0 or start >= length - MIN_PART_REMAINDER:
+    min_rem = max(MIN_PART_REMAINDER, 0.05 / clip.speed)
+    if seconds <= 0 or clip.length < 0.05 or start >= length:
         return []
+    if length - start <= min_rem:
+        return [replace(clip)] if start == 0.0 else []
     bounds = [max(0.0, start)]
-    while length - bounds[-1] > MIN_PART_REMAINDER and (not max_parts or len(bounds) <= max_parts):
+    while length - bounds[-1] > min_rem and (not max_parts or len(bounds) <= max_parts):
         nxt = bounds[-1] + seconds
         # A tiny leftover joins this piece instead of becoming a file of its own.
-        bounds.append(length if length - nxt <= MIN_PART_REMAINDER else nxt)
+        bounds.append(length if length - nxt <= min_rem else nxt)
     parts = []
     for a, b in zip(bounds, bounds[1:]):
         a, b = a * clip.speed, b * clip.speed     # to seconds of the source
@@ -409,9 +422,14 @@ def build_filtergraph(clips: list[Clip], s: ExportSettings, w: int, h: int, fps:
 
     if video:
         for k, ov in enumerate(s.overlays if overlay_input is not None else []):
+            if ov.start >= duration or (ov.end is not None and ov.end <= 0):
+                continue
+            start = max(0.0, ov.start)
             end = duration if ov.end is None else min(ov.end, duration)
-            enable = (f":enable='between(t,{ov.start:.3f},{end:.3f})'"
-                      if ov.start > 0 or ov.end is not None else "")
+            if end <= start:
+                continue
+            enable = (f":enable='between(t,{start:.3f},{end:.3f})'"
+                      if start > 0 or ov.end is not None else "")
             parts.append(f"[{v}][{overlay_input + k}:v]overlay=0:0{enable}[ov{k}]")
             v = f"ov{k}"
         # fps/format again: xfade drops the frame rate and negotiates 4:4:4, which some encoders
@@ -420,7 +438,8 @@ def build_filtergraph(clips: list[Clip], s: ExportSettings, w: int, h: int, fps:
         if s.fade_in > 0:
             tail.append(f"fade=t=in:st=0:d={s.fade_in:.3f}")
         if s.fade_out > 0:
-            tail.append(f"fade=t=out:st={max(0.0, duration - s.fade_out):.3f}:d={s.fade_out:.3f}")
+            d = min(s.fade_out, duration)
+            tail.append(f"fade=t=out:st={max(0.0, duration - d):.3f}:d={d:.3f}")
         if kind == "gif":
             colors = GIF_COLORS[s.preset]
             parts.append(f"[{v}]{','.join(tail)},split[g1][g2]")
@@ -453,7 +472,8 @@ def build_filtergraph(clips: list[Clip], s: ExportSettings, w: int, h: int, fps:
         if s.fade_in > 0:
             tail.append(f"afade=t=in:st=0:d={s.fade_in:.3f}")
         if s.fade_out > 0:
-            tail.append(f"afade=t=out:st={max(0.0, duration - s.fade_out):.3f}:d={s.fade_out:.3f}")
+            d = min(s.fade_out, duration)
+            tail.append(f"afade=t=out:st={max(0.0, duration - d):.3f}:d={d:.3f}")
         parts.append(f"[{cur}]{','.join(tail) or 'anull'}[aout]")
     return ";".join(parts)
 
@@ -466,9 +486,15 @@ def copy_mode_problems(clips: list[Clip], s: ExportSettings) -> tuple[list[str],
     ext = Path(s.output).suffix.lower() if s.output else ".mp4"
     if output_kind(s.output or "x.mp4") != "video":
         errors.append("No re-encode only works for video formats (MP4, MKV, MOV, WebM).")
-    if not codec_allowed(ext, clips[0].info.video_codec):
-        errors.append(f"{clips[0].info.video_codec.upper()} video can't go in a {ext} file "
-                      "without re-encoding.")
+    vcodec = clips[0].info.video_codec
+    allowed_v = COPY_VIDEO_CODECS.get(ext)
+    if (allowed_v is not None and vcodec not in allowed_v) or not codec_allowed(ext, vcodec):
+        errors.append(f"{vcodec.upper()} video can't go in a {ext} file without re-encoding.")
+    if not s.mute and clips[0].info.has_audio and clips[0].info.audio_codec:
+        acodec = clips[0].info.audio_codec
+        allowed_a = COPY_AUDIO_CODECS.get(ext)
+        if allowed_a is not None and acodec not in allowed_a:
+            errors.append(f"{acodec.upper()} audio can't go in a {ext} file without re-encoding.")
     if len(clips) > 1:
         first = clips[0].info
         if any((c.info.video_codec, c.info.width, c.info.height) !=
@@ -477,6 +503,9 @@ def copy_mode_problems(clips: list[Clip], s: ExportSettings) -> tuple[list[str],
                           "without re-encoding.")
         if len({c.info.has_audio for c in clips}) > 1:
             errors.append("Some clips have audio and some don't, so they can't be joined "
+                          "without re-encoding.")
+        elif not s.mute and first.has_audio and len({c.info.audio_codec for c in clips}) > 1:
+            errors.append("Clips have different audio codecs, so they can't be joined "
                           "without re-encoding.")
     if any(c.has_effects for c in clips):
         warnings.append("Speed, rotation, flips and reverse are ignored.")
@@ -495,21 +524,22 @@ def copy_mode_problems(clips: list[Clip], s: ExportSettings) -> tuple[list[str],
 def _copy_plan(head: list[str], clips: list[Clip], s: ExportSettings) -> ExportPlan:
     ext = Path(s.output).suffix.lower()
     faststart = ["-movflags", "+faststart"] if ext in MP4_LIKE else []
+    tag = ["-tag:v", "hvc1"] if clips[0].info.video_codec == "hevc" and ext in MP4_LIKE else []
     audio = [] if s.mute else ["-map", "0:a:0?"]
 
     def cut(c: Clip) -> list[str]:
         return head + ["-ss", f"{c.start:.3f}", "-t", f"{c.length:.3f}", "-i", c.info.path,
                        "-map", "0:v:0", *audio, "-c", "copy", "-avoid_negative_ts", "make_zero"]
 
-    w, h = clips[0].display_size
+    w, h = clips[0].info.width, clips[0].info.height
     total = sum(c.length for c in clips)
     if len(clips) == 1:
-        return ExportPlan([cut(clips[0]) + faststart + [s.output]], total, w, h, clips[0].info.fps,
+        return ExportPlan([cut(clips[0]) + tag + faststart + [s.output]], total, w, h, clips[0].info.fps,
                           s.output, None, 0, pass_durations=[total])
     passes = [cut(c) + [f"part{i}.mkv"] for i, c in enumerate(clips)]
     listing = "".join(f"file 'part{i}.mkv'\n" for i in range(len(clips)))
     passes.append(head + ["-f", "concat", "-safe", "0", "-i", "parts.txt", "-c", "copy",
-                          *faststart, s.output])
+                          *tag, *faststart, s.output])
     return ExportPlan(passes, total, w, h, clips[0].info.fps, s.output, None, 0,
                       pass_durations=[c.length for c in clips] + [total],
                       files={"parts.txt": listing})
@@ -557,25 +587,29 @@ def build_plan(ffmpeg: str, clips: list[Clip], s: ExportSettings) -> ExportPlan:
             w, h = output_frame(clips, s, short)
             notes.append(f"Resolution lowered to {short}p so the video stays watchable at this size.")
 
-    hw = ["-hwaccel", "auto"] if s.hw_decode else []
+    hw = ["-hwaccel", "auto"] if (s.hw_decode and video) else []
     inputs: list[str] = []
     for c in clips:
         inputs += hw + ["-ss", f"{c.start:.3f}", "-t", f"{c.length:.3f}", "-i", c.info.path]
     next_input = len(clips)
+    active_overlays = [ov for ov in s.overlays
+                       if ov.start < duration and (ov.end is None or ov.end > 0)]
     overlay_input = None
-    if video and s.overlays:
+    if video and active_overlays:
         overlay_input = next_input
-        for ov in s.overlays:
+        for ov in active_overlays:
             inputs += ["-i", ov.image]
-        next_input += len(s.overlays)
+        next_input += len(active_overlays)
     music_input = None
     if audio and s.music:
         music_input = next_input
         inputs += (["-stream_loop", "-1"] if s.music_loop else []) + \
                   ["-t", f"{duration + 1:.3f}", "-i", s.music]
 
+    graph_settings = replace(s, overlays=active_overlays)
+
     def graph(with_audio: bool) -> str:
-        return build_filtergraph(clips, s, w, h, fps, video=video, audio=with_audio, kind=kind,
+        return build_filtergraph(clips, graph_settings, w, h, fps, video=video, audio=with_audio, kind=kind,
                                  overlay_input=overlay_input, music_input=music_input)
 
     passes = []

@@ -61,7 +61,7 @@ class LayersPanel(QWidget):
         self.add_text_btn.clicked.connect(self.add_text)
         self.add_image_btn = QPushButton("+ Picture")
         self.add_image_btn.setToolTip("Add a logo, watermark or sticker (PNG with transparency works best)")
-        self.add_image_btn.clicked.connect(self.add_image)
+        self.add_image_btn.clicked.connect(lambda: self.add_image())
         row.addWidget(self.add_text_btn)
         row.addWidget(self.add_image_btn)
         row.addStretch()
@@ -200,7 +200,9 @@ class LayersPanel(QWidget):
             item = self.list.item(row)
             i = item.data(LAYER_ROLE)
             if 0 <= i < len(self.layers):
-                item.setText(self.layers[i].label)
+                layer = self.layers[i]
+                item.setText(layer.label)
+                item.setToolTip(layer.image or layer.text)
         self._filling = False
 
     def _sync_editor(self):
@@ -332,6 +334,8 @@ class LayersPanel(QWidget):
 
     def _rows_moved(self):
         order = [self.list.item(r).data(LAYER_ROLE) for r in range(self.list.count())][::-1]
+        if len(order) != len(self.layers) or set(order) != set(range(len(self.layers))):
+            return
         if order == list(range(len(self.layers))):
             return
         selected = self.layers[self._selected] if self.current() else None

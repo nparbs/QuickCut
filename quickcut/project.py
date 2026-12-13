@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, fields
 from pathlib import Path
 
 from . import __version__
+from .framing import clamp_zoom
 from .models import Clip, Layer
 
 PROJECT_EXT = ".qcut"
@@ -57,10 +59,20 @@ def layer_from_dict(entry: dict, project_dir: Path) -> Layer:
     layer = Layer()
     for key, value in entry.items():
         if key in LAYER_FIELDS and value is not None:
+            target = type(getattr(layer, key))
+            if target is not bool and isinstance(value, bool):
+                continue
             try:
-                setattr(layer, key, type(getattr(layer, key))(value))
+                converted = target(value)
             except (TypeError, ValueError):
-                pass
+                continue
+            if isinstance(converted, float) and not math.isfinite(converted):
+                continue
+            setattr(layer, key, converted)
+    layer.opacity = max(0.0, min(1.0, layer.opacity))
+    layer.size = max(1.0, min(100.0, layer.size))
+    layer.start = max(0.0, layer.start)
+    layer.duration = max(0.0, layer.duration)
     if layer.image:
         layer.image = _locate(layer.image, entry.get("image_relative"), project_dir) or layer.image
     if layer.kind not in ("text", "image"):
@@ -71,12 +83,17 @@ def layer_from_dict(entry: dict, project_dir: Path) -> Layer:
 def save_project(path: str, clips: list[Clip], export_state: dict, autosave_of: str | None = None,
                  layers: list[Layer] | None = None):
     project_dir = Path(path).resolve().parent
+    export = dict(export_state)
+    if export.get("music"):
+        rel = _relative(str(export["music"]), project_dir)
+        if rel:
+            export["music_relative"] = rel
     data = {
         "app": "QuickCut",
         "app_version": __version__,
         "format": FORMAT_VERSION,
         "clips": [clip_to_dict(c, project_dir) for c in clips],
-        "export": export_state,
+        "export": export,
         "layers": [layer_to_dict(layer, project_dir) for layer in layers or []],
     }
     if autosave_of:
@@ -92,28 +109,44 @@ def load_project(path: str) -> tuple[list[dict], dict]:
     """(clip entries with a resolved 'path' or 'missing': True, export state). Use load_layers for layers."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    if data.get("app") != "QuickCut":
+    if not isinstance(data, dict) or data.get("app") != "QuickCut":
         raise ValueError("This isn't a QuickCut project file.")
     if data.get("format", 0) > FORMAT_VERSION:
         raise ValueError("This project was saved by a newer version of QuickCut.")
+    raw_clips = data.get("clips", [])
+    if not isinstance(raw_clips, list):
+        raise ValueError("Invalid project file.")
     project_dir = Path(path).resolve().parent
     clips = []
-    for entry in data.get("clips", []):
+    for entry in raw_clips:
+        if not isinstance(entry, dict):
+            continue
         entry = dict(entry)
         found = _locate(entry.get("path", ""), entry.get("relative"), project_dir)
         entry["missing"] = found is None
         if found:
             entry["path"] = found
         clips.append(entry)
-    return clips, data.get("export", {})
+    raw_export = data.get("export", {})
+    export = dict(raw_export) if isinstance(raw_export, dict) else {}
+    if export.get("music"):
+        found_music = _locate(str(export["music"]), export.get("music_relative"), project_dir)
+        if found_music:
+            export["music"] = found_music
+    export.pop("music_relative", None)
+    return clips, export
 
 
 def load_layers(path: str) -> list[Layer] | None:
     """The project's layers, or None for a project saved before layers existed."""
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("This isn't a QuickCut project file.")
     if "layers" not in data:
         return None
+    if not isinstance(data["layers"], list):
+        raise ValueError("Invalid project file.")
     project_dir = Path(path).resolve().parent
     return [layer_from_dict(e, project_dir) for e in data["layers"] if isinstance(e, dict)]
 
@@ -129,9 +162,26 @@ def autosave_origin(path: str) -> str | None:
 
 def apply_clip_fields(clip: Clip, entry: dict):
     for key in CLIP_FIELDS:
-        if key in entry:
-            setattr(clip, key, type(getattr(clip, key))(entry[key]))
+        if key in entry and entry[key] is not None:
+            target = type(getattr(clip, key))
+            val = entry[key]
+            if target is not bool and isinstance(val, bool):
+                continue
+            try:
+                converted = target(val)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(converted, float) and not math.isfinite(converted):
+                continue
+            setattr(clip, key, converted)
+    clip.speed = max(0.25, min(4.0, clip.speed))
+    clip.rotate = (round(clip.rotate / 90) * 90) % 360
+    clip.volume = max(0.0, min(4.0, clip.volume))
     zoom = entry.get("zoom")
-    clip.zoom = float(zoom) if isinstance(zoom, (int, float)) else None
-    clip.end = min(clip.end, clip.info.duration)
-    clip.start = max(0.0, min(clip.start, clip.end - 0.1))
+    if isinstance(zoom, (int, float)) and not isinstance(zoom, bool) and math.isfinite(float(zoom)):
+        clip.zoom = clamp_zoom(float(zoom))
+    else:
+        clip.zoom = None
+    min_end = min(0.1, clip.info.duration)
+    clip.end = max(min_end, min(clip.end, clip.info.duration))
+    clip.start = max(0.0, min(clip.start, max(0.0, clip.end - 0.1)))

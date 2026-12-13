@@ -143,13 +143,13 @@ class TrimBar(QWidget):
     def _drag_to(self, x: float):
         t = self._t(x)
         if self._drag == "start":
-            self.start = min(t, self.end - MIN_LENGTH)
-            self.startChanged.emit(max(0.0, self.start))
-            self.seekRequested.emit(max(0.0, self.start))
+            self.start = max(0.0, min(t, max(0.0, self.end - MIN_LENGTH)))
+            self.startChanged.emit(self.start)
+            self.seekRequested.emit(self.start)
         elif self._drag == "end":
-            self.end = max(t, self.start + MIN_LENGTH)
-            self.endChanged.emit(min(self.duration, self.end))
-            self.seekRequested.emit(min(self.duration, self.end))
+            self.end = min(self.duration, max(t, min(self.duration, self.start + MIN_LENGTH)))
+            self.endChanged.emit(self.end)
+            self.seekRequested.emit(self.end)
         else:
             self.seekRequested.emit(t)
         self.update()

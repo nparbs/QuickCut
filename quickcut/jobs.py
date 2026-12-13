@@ -81,6 +81,12 @@ class JobQueue(QObject):
         self.cancel_current()
         self.changed.emit()
 
+    def wait_for_stop(self, timeout_ms: int = 3000):
+        if self._runner is not None:
+            self._runner.wait_for_stop(timeout_ms)
+        for j in self.jobs:
+            self._cleanup(j)
+
     def _next(self):
         if self.current is not None:
             return

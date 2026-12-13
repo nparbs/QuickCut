@@ -69,6 +69,7 @@ def win(app, monkeypatch):
     yield w
     w._dirty = False
     w.queue.cancel_all()
+    w.shutdown()
     w.close()
 
 
@@ -180,6 +181,7 @@ def test_autosave_and_recovery(win, media, monkeypatch):
 
     # A clean close removes it, so the next start asks nothing.
     second._dirty = False
+    second.shutdown()
     second.close()
     assert not os.path.exists(path)
     win._dirty = False
@@ -202,6 +204,7 @@ def test_autosave_remembers_the_project_and_saving_clears_it(win, media, monkeyp
     assert second.project_path == project and second._dirty
     assert second.save_project()
     assert not os.path.exists(path)
+    second.shutdown()
     second.close()
     win._dirty = False
 
@@ -378,12 +381,13 @@ def test_themes(win, app):
 
 def test_single_instance_handoff(app, media):
     from quickcut.single_instance import InstanceServer
-    server = InstanceServer()
+    name = f"QuickCut-test-{os.getpid()}"
+    server = InstanceServer(name=name)
     got = []
     server.filesReceived.connect(got.extend)
     code = ("import sys; from PySide6.QtCore import QCoreApplication; a = QCoreApplication(sys.argv); "
             "from quickcut.single_instance import send_to_running; "
-            f"sys.exit(0 if send_to_running([{media['a']!r}], 5000) else 3)")
+            f"sys.exit(0 if send_to_running([{media['a']!r}], 5000, name={name!r}) else 3)")
     proc = subprocess.Popen([sys.executable, "-c", code], cwd=os.path.dirname(os.path.dirname(__file__)))
     wait_for(lambda: proc.poll() is not None and got, timeout=20)
     assert proc.returncode == 0 and got == [media["a"]]
@@ -395,7 +399,7 @@ import sys, time
 from PySide6.QtCore import QCoreApplication
 app = QCoreApplication(sys.argv)
 from quickcut.single_instance import become_primary
-server = become_primary([sys.argv[1]])
+server = become_primary([sys.argv[1]], name=sys.argv[2])
 if server is None:
     print("handed-off", flush=True)
     sys.exit(0)
@@ -416,7 +420,8 @@ def test_simultaneous_launches_open_one_window(app, tmp_path):
     script.write_text(LAUNCHER, encoding="utf-8")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, PYTHONPATH=root)
-    procs = [subprocess.Popen([sys.executable, str(script), f"file{i}.mp4"], stdout=subprocess.PIPE,
+    name = f"QuickCut-test-multi-{os.getpid()}"
+    procs = [subprocess.Popen([sys.executable, str(script), f"file{i}.mp4", name], stdout=subprocess.PIPE,
                               text=True, env=env) for i in range(4)]
     outputs = sorted(p.communicate(timeout=60)[0].strip() for p in procs)
     # One window; the other three launches hand their files to it over the pipe.
@@ -536,3 +541,125 @@ def test_failed_export_keeps_the_existing_file(app, media):
     assert run(good) is True
     assert probe(TOOLS, out).width == 1280
     assert not [n for n in os.listdir(media["dir"]) if "quickcut-partial" in n]
+
+
+def test_failed_recovery_does_not_bind_origin_project(win, monkeypatch):
+    autosave = mw.autosave_path()
+    with open(autosave, "w", encoding="utf-8") as f:
+        f.write('{"app": "QuickCut", "format": 999, "autosave_of": "C:/important/real.qcut"}')
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    win.offer_recovery()
+    assert win.project_path is None and not win._dirty and not win.clips
+    if os.path.exists(autosave):
+        os.remove(autosave)
+
+
+def test_export_panel_wav_fps_and_saved_encoder(app):
+    p = ep.ExportPanel()
+    p.show()
+    p.set_state({"format": ".wav"})
+    app.processEvents()
+    assert not p.audio_bitrate.isVisible()
+    assert not p.sec_audio.form.labelForField(p.audio_bitrate).isVisible()
+    p.fps.setCurrentText("24_0")
+    assert p._fps_value() is None
+
+    p2 = ep.ExportPanel()
+    p2.set_state({"format": ".mp4", "codec": "h264", "encoder": "libx264"})
+    p2.format.setCurrentIndex(1)
+    assert p2._saved_choice.get("encoder") == "libx264"
+
+
+def test_player_view_hidden_layer_wheel_switch_and_pan_wiggle(app):
+    from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent, QWheelEvent
+    from quickcut.models import Layer
+    from quickcut.player_view import PlayerView
+
+    view = PlayerView()
+    view.resize(640, 360)
+    view.show()
+    layer = Layer("text", text="Hi", x=0.5, y=0.5, size=10.0, hidden=True)
+    view.set_frame((1280, 720), (1280, 720), "pad")
+    view.set_layers([layer], 0)
+    app.processEvents()
+
+    edits = []
+    view.framingEdited.connect(lambda z, px, py, fin: edits.append(("frame", fin)))
+    view.layerEdited.connect(lambda i, x, y, s, fin: edits.append(("layer", fin)))
+
+    center = view.mapFromScene(QPointF(640, 360))
+    ev = QWheelEvent(QPointF(center), QPointF(center), QPoint(0, 0), QPoint(0, 120),
+                     Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+    view.wheelEvent(ev)
+    assert layer.size == 10.0
+    assert any(kind == "frame" for kind, _ in edits)
+
+    # Un-hide layer and scroll it, then switch to video -> flushes layer finished=True
+    layer.hidden = False
+    view.set_layers([layer], 0)
+    edits.clear()
+    view.wheelEvent(ev)
+    edge = view.mapFromScene(QPointF(10, 10))
+    ev2 = QWheelEvent(QPointF(edge), QPointF(edge), QPoint(0, 0), QPoint(0, 120),
+                      Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
+    view.wheelEvent(ev2)
+    assert ("layer", True) in edits
+
+    # Pan wiggle returning to start still emits finished=True
+    edits.clear()
+    p0 = QPointF(edge)
+    p1 = QPointF(edge.x() + 20, edge.y())
+    press = QMouseEvent(QEvent.MouseButtonPress, p0, p0, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+    move = QMouseEvent(QEvent.MouseMove, p1, p1, Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+    back = QMouseEvent(QEvent.MouseMove, p0, p0, Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+    rel = QMouseEvent(QEvent.MouseButtonRelease, p0, p0, Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+    view.mousePressEvent(press)
+    view.mouseMoveEvent(move)
+    view.mouseMoveEvent(back)
+    view.mouseReleaseEvent(rel)
+    assert ("frame", True) in edits
+    view.close()
+
+
+def test_export_parts_offsets_timed_layers_and_cleans_failed_plan(win, media, monkeypatch, tmp_path):
+    from quickcut import split_dialog as sd
+    win.add_files([media["a"]])  # 4s
+    win.panel.set_state({"format": ".mkv", "mode": "preset", "aspect": ""})
+    win.layers_panel.add_text()
+    win.layers[0].start = 2.0
+    win.layers[0].duration = 1.5  # 2.0..3.5s -> only overlaps part 2 (2.0..4.0s)
+
+    out_dir = tmp_path / "parts_layers"
+    out_dir.mkdir()
+    monkeypatch.setattr(mw.QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: str(out_dir)))
+
+    def fake_exec(dialog):
+        dialog.start.setValue(0.0)
+        dialog.seconds.setValue(2.0)
+        dialog.max_parts.setValue(0)
+        dialog.preset.setCurrentIndex(dialog.preset.findData(sd.CURRENT))
+        return sd.SplitDialog.Accepted
+
+    monkeypatch.setattr(sd.SplitDialog, "exec", fake_exec)
+    win.export_parts()
+    assert len(win.queue.jobs) == 2
+    p1_plan, p2_plan = win.queue.jobs[0].plan, win.queue.jobs[1].plan
+    assert not any("overlay=0:0" in p for p in p1_plan.passes[-1])
+    assert any("overlay=0:0" in p for p in p2_plan.passes[-1])
+    _run_queue(win)
+
+
+def test_convert_window_close_during_probe_starts_no_runner(app, media, monkeypatch):
+    from quickcut.quick_convert import ConvertWindow
+    w = ConvertWindow(TOOLS)
+    w.show()
+
+    def close_during_probe(_tools, _path):
+        w.close()
+        return probe(TOOLS, media["a"])
+
+    monkeypatch.setattr("quickcut.quick_convert.probe", close_during_probe)
+    w.add_files([media["a"]])
+    app.processEvents()
+    assert w.runner is None

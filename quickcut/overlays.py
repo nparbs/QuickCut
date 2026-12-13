@@ -17,7 +17,11 @@ _image_cache: dict[str, QImage] = {}
 
 def _picture(path: str) -> QImage:
     key = os.path.normcase(os.path.abspath(path))
-    stamp = f"{key}|{os.path.getmtime(path) if os.path.isfile(path) else 0}"
+    try:
+        mtime = os.path.getmtime(path) if os.path.isfile(path) else 0
+    except OSError:
+        mtime = 0
+    stamp = f"{key}|{mtime}"
     img = _image_cache.get(stamp)
     if img is None:
         img = QImage(path)
@@ -100,7 +104,8 @@ def layer_image(layer: Layer, w: int, h: int) -> QImage:
 def render_layer(path: str, layer: Layer, w: int, h: int) -> str:
     if layer.kind == "image" and (not layer.image or _picture(layer.image).isNull()):
         raise ValueError(f"Couldn't read the picture: {os.path.basename(layer.image) or '(none)'}")
-    layer_image(layer, w, h).save(path)
+    if not layer_image(layer, w, h).save(path):
+        raise ValueError(f"Couldn't write overlay image: {os.path.basename(path)}")
     return path
 
 

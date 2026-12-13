@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import os
 import shutil
 import subprocess
@@ -138,7 +139,10 @@ class MainWindow(QMainWindow):
         self._last_key = ""
         self._last_time = 0.0
         self._restoring = False
+        self._closing = False
         self._preview_runner: ExportRunner | None = None
+        self._preview_temp_dir: str | None = None
+        self._manual_update_check = False
 
         self.cache = MediaCache(tools, self)
         self.cache.ready.connect(self._image_ready)
@@ -148,6 +152,8 @@ class MainWindow(QMainWindow):
         self.queue.progress.connect(self._job_progress)
         self.queue.finished.connect(self._job_finished)
         self.updates = UpdateChecker(self)
+        self.updates.result.connect(self._on_update_result)
+        self.updates.failed.connect(self._on_update_failed)
 
         self.setAcceptDrops(True)
         self.resize(1440, 860)
@@ -170,7 +176,6 @@ class MainWindow(QMainWindow):
         self._autosave_timer.timeout.connect(self._autosave)
         self._autosave_timer.start(AUTOSAVE_MS)
         if self.qsettings.value("updates/check", False, type=bool):
-            self.updates.result.connect(self._update_result_quiet)
             self.updates.check()
 
     # == UI construction ===========================================================================
@@ -520,7 +525,7 @@ class MainWindow(QMainWindow):
         self._action(m, "About QuickCut", lambda: QMessageBox.about(
             self, "About QuickCut",
             f"<b>QuickCut {__version__}</b><br>Trim, join, resize and compress videos.<br><br>"
-            f"Powered by FFmpeg:<br><code>{self.tools.ffmpeg}</code><br><br>"
+            f"Powered by FFmpeg:<br><code>{html.escape(self.tools.ffmpeg)}</code><br><br>"
             f"<a href='{RELEASES_PAGE}'>Releases on GitHub</a>"))
         self._update_undo_actions()
 
@@ -555,13 +560,25 @@ class MainWindow(QMainWindow):
 
     def _detect_encoders(self):
         self.panel.status.setText("Checking which encoders (GPU/CPU) this PC supports…")
-        self._probe = _EncoderProbe()
+        self._probe = _EncoderProbe(self)
         self._probe.done.connect(self._encoders_ready)
         probe_obj = self._probe
-        threading.Thread(target=lambda: probe_obj.done.emit(detect_encoders(self.tools)),
-                         daemon=True).start()
+
+        def run():
+            try:
+                encs = detect_encoders(self.tools)
+            except Exception:  # noqa: BLE001 - never leave UI stuck checking encoders
+                encs = []
+            try:
+                probe_obj.done.emit(encs)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _encoders_ready(self, encoders):
+        if self._closing:
+            return
         self._encoders = encoders
         self.panel.set_encoders(encoders)
         self._idle_status()
@@ -1003,6 +1020,11 @@ class MainWindow(QMainWindow):
             self._seek(self._pending_seek)
             self._pending_seek = None
             self.player.pause()  # renders the first frame without playing
+        elif status == QMediaPlayer.EndOfMedia and self.loop.isChecked():
+            clip = self._clip()
+            if clip is not None:
+                self._seek(clip.start)
+                self.player.play()
 
     # == thumbnails ================================================================================
 
@@ -1135,7 +1157,8 @@ class MainWindow(QMainWindow):
             self._clear_autosave()
             return
         origin = autosave_origin(path)
-        self.open_project(path, confirm=False, recovered=True)
+        if not self.open_project(path, confirm=False, recovered=True):
+            return
         self.project_path = origin
         self._set_dirty()
 
@@ -1199,15 +1222,15 @@ class MainWindow(QMainWindow):
         if path:
             self.open_project(path, confirm=False)
 
-    def open_project(self, path: str, confirm: bool = True, recovered: bool = False):
+    def open_project(self, path: str, confirm: bool = True, recovered: bool = False) -> bool:
         if confirm and not self._confirm_discard():
-            return
+            return False
         try:
             entries, export_state = load_project(path)
             layers = load_layers(path)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             QMessageBox.warning(self, "Couldn't open project", str(exc))
-            return
+            return False
         problems, clips = [], []
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
@@ -1240,6 +1263,7 @@ class MainWindow(QMainWindow):
             self._clear_autosave()
         if problems:
             QMessageBox.warning(self, "Some clips couldn't be loaded", "\n".join(problems[:15]))
+        return True
 
     def save_project(self) -> bool:
         if not self.project_path:
@@ -1263,9 +1287,13 @@ class MainWindow(QMainWindow):
             return False
         if not path.lower().endswith(PROJECT_EXT):
             path += PROJECT_EXT
+        previous = self.project_path
         self.project_path = path
+        if not self.save_project():
+            self.project_path = previous
+            return False
         self.qsettings.setValue("dirs/project", str(Path(path).parent))
-        return self.save_project()
+        return True
 
     def _recent(self) -> list[str]:
         value = self.qsettings.value("recent/projects", [])
@@ -1320,7 +1348,7 @@ class MainWindow(QMainWindow):
             item.setText(f"{i + 1}. {c.info.name}\n{fmt_time(c.out_length)} · {c.info.width}×{c.info.height} · "
                          f"{c.info.fps_value:.3g} fps" + (f"\n{' · '.join(tags)}" if tags else ""))
         if clips:
-            total = sum(c.out_length for c in clips)
+            total = output_duration(clips, self._framing_settings()[0])
             self.total_label.setText(f"{len(clips)} clip{'s' if len(clips) != 1 else ''}, {fmt_time(total)} total")
         else:
             self.total_label.setText("")
@@ -1397,29 +1425,45 @@ class MainWindow(QMainWindow):
             return None
         return clips
 
-    def _plan_with_overlays(self, clips: list[Clip], s: ExportSettings) -> tuple[ExportPlan, str | None]:
+    def _plan_with_overlays(self, clips: list[Clip], s: ExportSettings,
+                            layer_offset: float = 0.0) -> tuple[ExportPlan, str | None]:
         """Build the plan, rendering the layers at the final frame size first."""
         plan = build_plan(self.tools.ffmpeg, clips, s)
         layers = [layer for layer in self.layers if not layer.hidden and not layer.empty]
         if s.mode == "copy" or output_kind(s.output) == "audio" or not layers:
             return plan, None
+        timed_layers = []
+        for layer in layers:
+            ov_start = layer.start - layer_offset
+            ov_end = None if layer.end is None else layer.end - layer_offset
+            if ov_start >= plan.duration or (ov_end is not None and ov_end <= 0):
+                continue
+            ov_start = max(0.0, ov_start)
+            if ov_end is not None:
+                ov_end = min(plan.duration, ov_end)
+            if ov_end is not None and ov_end <= ov_start:
+                continue
+            timed_layers.append((layer, ov_start, ov_end))
+        if not timed_layers:
+            return plan, None
         temp_dir = tempfile.mkdtemp(prefix="quickcut_overlay_")
         try:
             overlays = []
-            for k, layer in enumerate(layers):
+            for k, (layer, ov_start, ov_end) in enumerate(timed_layers):
                 path = render_layer(os.path.join(temp_dir, f"layer{k}.png"), layer, plan.width, plan.height)
-                overlays.append(Overlay(path, layer.start, layer.end))
+                overlays.append(Overlay(path, ov_start, ov_end))
             return build_plan(self.tools.ffmpeg, clips, replace(s, overlays=overlays)), temp_dir
         except Exception:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise
 
-    def _queue_export(self, clips: list[Clip], output: str, panel: ExportPanel | None = None) -> bool:
+    def _queue_export(self, clips: list[Clip], output: str, panel: ExportPanel | None = None,
+                      layer_offset: float = 0.0) -> bool:
         panel = panel or self.panel
         s = panel.settings()
         s.output = output
         try:
-            plan, temp_dir = self._plan_with_overlays(clips, s)
+            plan, temp_dir = self._plan_with_overlays(clips, s, layer_offset=layer_offset)
         except ValueError as exc:
             QMessageBox.warning(self, "QuickCut", str(exc))
             return False
@@ -1463,6 +1507,8 @@ class MainWindow(QMainWindow):
             return
         self.qsettings.setValue("dirs/save", out_dir)
         ext = self.panel.extension
+        crossfade = effective_crossfade(clips, self._framing_settings()[0])
+        offset = 0.0
         used: set[str] = set()
         added = 0
         for clip in clips:
@@ -1473,8 +1519,9 @@ class MainWindow(QMainWindow):
                 path = Path(out_dir) / f"{stem}_{n}{ext}"
                 n += 1
             used.add(os.path.normcase(str(path)))
-            if not self._queue_export([clip], str(path)):
+            if not self._queue_export([clip], str(path), layer_offset=offset):
                 break
+            offset += clip.out_length - crossfade
             added += 1
         if added:
             self.jobs_dock.show()
@@ -1525,11 +1572,15 @@ class MainWindow(QMainWindow):
         self.qsettings.setValue("dirs/save", out_dir)
         self.player.pause()
         ext = panel.extension
+        s_panel = panel.settings()
+        crossfade = effective_crossfade(clips, self._framing_settings()[0])
+        clip_offset = 0.0
         used: set[str] = set()
         added, folders = 0, []
         for clip in clips:
             parts = dialog.parts(clip)
             if not parts:
+                clip_offset += clip.out_length - crossfade
                 continue
             # Each clip's parts go in a folder of their own, which is never reused.
             base = Path(clip.info.path).stem
@@ -1538,22 +1589,33 @@ class MainWindow(QMainWindow):
                 folder = Path(out_dir) / f"{base}_parts_{n}"
                 n += 1
             used.add(os.path.normcase(str(folder)))
+            planned: list[tuple[ExportPlan, str | None]] = []
+            try:
+                for i, part in enumerate(parts, 1):
+                    path = folder / part_filename(base, i, len(parts), part, ext)
+                    part_into = (clip.end - part.end) / clip.speed if clip.reverse else (part.start - clip.start) / clip.speed
+                    part_settings = replace(s_panel, output=str(path))
+                    planned.append(self._plan_with_overlays([part], part_settings, layer_offset=clip_offset + part_into))
+            except ValueError as exc:
+                for _plan, tdir in planned:
+                    if tdir:
+                        shutil.rmtree(tdir, ignore_errors=True)
+                QMessageBox.warning(self, "QuickCut", str(exc))
+                break
             try:
                 folder.mkdir(parents=True)
                 write_parts_index(str(folder / PARTS_INDEX), base, parts, ext)
             except OSError as exc:
+                for _plan, tdir in planned:
+                    if tdir:
+                        shutil.rmtree(tdir, ignore_errors=True)
                 QMessageBox.warning(self, "QuickCut", f"Can't create {folder}:\n{exc}")
                 break
             folders.append(folder)
-            stopped = False
-            for i, part in enumerate(parts, 1):
-                path = folder / part_filename(base, i, len(parts), part, ext)
-                if not self._queue_export([part], str(path), panel):
-                    stopped = True
-                    break
+            for plan, tdir in planned:
+                self.queue.add(Job(plan, tdir, notes=plan.notes))
                 added += 1
-            if stopped:
-                break
+            clip_offset += clip.out_length - crossfade
         if added:
             self.jobs_dock.show()
             where = folders[0].name if len(folders) == 1 else f"{len(folders)} folders"
@@ -1592,9 +1654,9 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("Export finished")
         box.setIcon(QMessageBox.Warning if job.warning else QMessageBox.Information)
-        notes = "".join(f"<br>{n}" for n in job.notes)
-        box.setText(f"Saved <b>{job.name}</b> ({job.detail}){notes}"
-                    + (f"<br><br>{job.warning}" if job.warning else ""))
+        notes = "".join(f"<br>{html.escape(n)}" for n in job.notes)
+        box.setText(f"Saved <b>{html.escape(job.name)}</b> ({html.escape(job.detail)}){notes}"
+                    + (f"<br><br>{html.escape(job.warning)}" if job.warning else ""))
         show = box.addButton("Show in folder", QMessageBox.ActionRole)
         play = box.addButton("Play", QMessageBox.ActionRole)
         box.addButton(QMessageBox.Close)
@@ -1638,15 +1700,17 @@ class MainWindow(QMainWindow):
         dialog.setMinimumDuration(0)
         runner = ExportRunner(plan, self)
         self._preview_runner = runner
+        self._preview_temp_dir = temp_dir
         runner.progress.connect(lambda f, _t: dialog.setValue(int(f * 1000)))
         dialog.canceled.connect(runner.cancel)
 
         def done(ok: bool, message: str):
             self._preview_runner = None
+            tdir, self._preview_temp_dir = self._preview_temp_dir, None
             runner.deleteLater()
             dialog.reset()
-            if temp_dir:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+            if tdir:
+                shutil.rmtree(tdir, ignore_errors=True)
             if ok:
                 PreviewDialog(message, self).show()
             elif message != "Export cancelled.":
@@ -1674,39 +1738,36 @@ class MainWindow(QMainWindow):
         self.shell_act.setChecked(shell_integration.is_registered())
 
     def check_updates(self):
+        self._manual_update_check = True
         self.statusBar().showMessage("Checking for updates…")
-
-        def disconnect():
-            self.updates.result.disconnect(result)
-            self.updates.failed.disconnect(failed)
-            self.statusBar().clearMessage()
-
-        def result(version: str, url: str):
-            disconnect()
-            if version:
-                self._show_update(version, url)
-                if QMessageBox.question(self, "Update available",
-                                        f"QuickCut {version} is available (you have {__version__}). "
-                                        "Open the download page?") == QMessageBox.Yes:
-                    QDesktopServices.openUrl(QUrl(url))
-            else:
-                QMessageBox.information(self, "QuickCut", f"You have the latest version ({__version__}).")
-
-        def failed(message: str):
-            disconnect()
-            QMessageBox.warning(self, "QuickCut", f"Couldn't check for updates:\n{message}")
-
-        self.updates.result.connect(result)
-        self.updates.failed.connect(failed)
         self.updates.check()
 
-    def _update_result_quiet(self, version: str, url: str):
-        self.updates.result.disconnect(self._update_result_quiet)
+    def _on_update_result(self, version: str, url: str):
+        manual, self._manual_update_check = self._manual_update_check, False
+        if manual:
+            self.statusBar().clearMessage()
+        safe_url = url if url.startswith("https://github.com/") else RELEASES_PAGE
         if version:
-            self._show_update(version, url)
+            self._show_update(version, safe_url)
+            if manual and QMessageBox.question(
+                    self, "Update available",
+                    f"QuickCut {version} is available (you have {__version__}). "
+                    "Open the download page?") == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(safe_url))
+        elif manual:
+            QMessageBox.information(self, "QuickCut", f"You have the latest version ({__version__}).")
+
+    def _on_update_failed(self, message: str):
+        manual, self._manual_update_check = self._manual_update_check, False
+        if manual:
+            self.statusBar().clearMessage()
+            QMessageBox.warning(self, "QuickCut", f"Couldn't check for updates:\n{message}")
 
     def _show_update(self, version: str, url: str):
-        self.update_label.setText(f"<a href='{url}'>QuickCut {version} is available</a>")
+        safe_url = url if url.startswith("https://github.com/") else RELEASES_PAGE
+        self.update_label.setText(
+            f"<a href='{html.escape(safe_url, quote=True)}'>QuickCut {html.escape(version)} is available</a>"
+        )
         self.update_label.show()
 
     # == window ====================================================================================
@@ -1741,10 +1802,23 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard(closing=True):
             e.ignore()
             return
+        self._closing = True
         self._clear_autosave()
         self.queue.cancel_all()
+        self.queue.wait_for_stop(3000)
         if self._preview_runner:
             self._preview_runner.cancel()
+            self._preview_runner.wait_for_stop(3000)
+            self._preview_runner = None
+        if self._preview_temp_dir:
+            shutil.rmtree(self._preview_temp_dir, ignore_errors=True)
+            self._preview_temp_dir = None
+        if isinstance(PreviewDialog, type):
+            for dlg in self.findChildren(PreviewDialog):
+                dlg.close()
+        if self._scratch_panel is not None:
+            self._scratch_panel.deleteLater()
+            self._scratch_panel = None
         self.panel.save_state(self.qsettings)
         self.qsettings.setValue("window/geometry", self.saveGeometry())
         self.qsettings.setValue("window/splitter", self.splitter.saveState())

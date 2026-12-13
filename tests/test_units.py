@@ -17,6 +17,8 @@ def _info(path="x.mp4", w=1920, h=1080):
 
 def test_version_compare():
     assert parse_version("v1.2.3") == (1, 2, 3)
+    assert parse_version("1.0.0") == parse_version("1.0")
+    assert not is_newer("1.0.0", "1.0")
     assert is_newer("v0.10.0", "0.9.9") and not is_newer("v0.2.0", "0.2.0")
 
 
@@ -229,3 +231,77 @@ def test_media_cache_job_that_raises_still_finishes():
     results = []
     _Job(lambda: 1 / 0, results.append).run()
     assert len(results) == 1 and results[0].isNull()
+
+
+def test_split_into_parts_respects_min_source_length():
+    from quickcut.command import build_plan, split_into_parts
+    from quickcut.models import ExportSettings
+    # 0.25x speed: out_length = 40s; starting at 39.85s would leave 0.15s out / 0.0375s source (< 0.05s)
+    clip = Clip(_info(), speed=0.25)
+    assert split_into_parts(clip, 10.0, start=39.85) == []
+    # Even when a small leftover exists, every produced part must be >= 0.05s source length.
+    parts = split_into_parts(clip, 10.0, start=39.7)
+    assert parts and all(p.length >= 0.05 for p in parts)
+    build_plan("ffmpeg", [parts[-1]], ExportSettings(output="out.mp4"))
+    # At 4x speed on a 0.2s clip (out_length = 0.05s), start=0 still yields 1 whole part.
+    short_fast = Clip(MediaInfo("x.mp4", 0.2, 1920, 1080, "30", 30, True, "h264", 0), speed=4.0)
+    assert _spans(split_into_parts(short_fast, 5.0, start=0.0)) == [(0.0, 0.2)]
+
+
+def test_apply_clip_fields_sanitizes_invalid_values():
+    clip = Clip(_info())
+    apply_clip_fields(clip, {"speed": 0, "zoom": True, "end": -5, "start": None, "rotate": 95, "volume": -2})
+    assert clip.speed == 0.25
+    assert clip.zoom is None
+    assert clip.end == 0.1
+    assert clip.start == 0.0
+    assert clip.rotate == 90
+    assert clip.volume == 0.0
+    assert clip.out_length > 0
+
+
+def test_project_music_relative_path(tmp_path):
+    video = tmp_path / "media" / "clip.mp4"
+    music = tmp_path / "media" / "song.mp3"
+    video.parent.mkdir()
+    video.write_bytes(b"")
+    music.write_bytes(b"")
+    proj = tmp_path / "p.qcut"
+    save_project(str(proj), [Clip(_info(str(video)))], {"music": str(music)})
+    moved = tmp_path.parent / (tmp_path.name + "_music_moved")
+    tmp_path.rename(moved)
+    _entries, export = load_project(str(moved / "p.qcut"))
+    assert export["music"] == str(moved / "media" / "song.mp3")
+    assert "music_relative" not in export
+
+
+def test_copy_mode_validation_and_hevc_tag():
+    from quickcut.command import build_plan, copy_mode_problems
+    from quickcut.models import ExportSettings
+    prores = Clip(MediaInfo("x.mov", 5, 1920, 1080, "30", 30, True, "prores", 0, audio_codec="pcm_s16le"))
+    errors, _ = copy_mode_problems([prores], ExportSettings(output="out.mp4", mode="copy"))
+    assert len(errors) >= 2
+    aac_clip = Clip(MediaInfo("a.mp4", 5, 1920, 1080, "30", 30, True, "h264", 0, audio_codec="aac"))
+    mp3_clip = Clip(MediaInfo("b.mp4", 5, 1920, 1080, "30", 30, True, "h264", 0, audio_codec="mp3"))
+    errors, _ = copy_mode_problems([aac_clip, mp3_clip], ExportSettings(output="out.mp4", mode="copy"))
+    assert any("audio codecs" in e for e in errors)
+    hevc1 = Clip(MediaInfo("h1.mp4", 5, 1920, 1080, "30", 30, True, "hevc", 0, audio_codec="aac"))
+    hevc2 = Clip(MediaInfo("h2.mp4", 5, 1920, 1080, "30", 30, True, "hevc", 0, audio_codec="aac"))
+    plan = build_plan("ffmpeg", [hevc1, hevc2], ExportSettings(output="out.mp4", mode="copy"))
+    assert "-tag:v" in plan.passes[-1] and "hvc1" in plan.passes[-1]
+
+
+def test_build_plan_audio_hwaccel_fade_clamp_and_out_of_range_overlays():
+    from quickcut.command import build_filtergraph, build_plan
+    from quickcut.models import ExportSettings, Overlay
+    clip = Clip(_info())
+    audio_plan = build_plan("ffmpeg", [clip], ExportSettings(output="out.mp3", hw_decode=True))
+    assert "-hwaccel" not in audio_plan.passes[0]
+    fg = build_filtergraph([clip], ExportSettings(fade_out=25.0), 1920, 1080, "30")
+    assert "fade=t=out:st=0.000:d=10.000" in fg
+    assert "afade=t=out:st=0.000:d=10.000" in fg
+    ov_plan = build_plan("ffmpeg", [clip], ExportSettings(
+        output="out.mp4",
+        overlays=[Overlay("later.png", start=20.0, end=25.0), Overlay("before.png", start=0.0, end=0.0)],
+    ))
+    assert "later.png" not in ov_plan.passes[-1] and "before.png" not in ov_plan.passes[-1]

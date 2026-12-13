@@ -32,6 +32,7 @@ class ExportRunner(QObject):
         self._pass = 0
         self._retries = 0
         self._cancelled = False
+        self._finished = False
         self._stderr = ""
         self._buffer = ""
         self._workdir = tempfile.mkdtemp(prefix="quickcut_")
@@ -174,6 +175,16 @@ class ExportRunner(QObject):
         except OSError:
             pass
 
+    def wait_for_stop(self, timeout_ms: int = 3000):
+        proc = self._proc
+        if proc is not None and proc.state() != QProcess.NotRunning:
+            proc.waitForFinished(timeout_ms)
+        self._remove_output()
+        shutil.rmtree(self._workdir, ignore_errors=True)
+
     def _finish(self, ok: bool, message: str):
+        if self._finished:
+            return
+        self._finished = True
         shutil.rmtree(self._workdir, ignore_errors=True)
         self.finished.emit(ok, message)
