@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-12
+
+### Fixes
+- **Crash recovery can no longer wipe a project.** If a recovered edit can't load any of its clips (for example a drive is unplugged), QuickCut now leaves your original project file alone and asks where to save instead of overwriting it with an empty project.
+- Closing QuickCut during an export or preview now cleans up partial files and temporary folders, and no longer pops up "Export finished" while closing.
+- **Convert to MP4** handles videos with several audio tracks and HDR videos, and closing its window no longer leaves FFmpeg running.
+- "Split into parts" works at slow and fast speeds, and text and picture layers keep their timing in "Export each clip separately" and "Split into parts".
+- Copy mode checks the output can hold the streams and keeps HEVC playable on Apple devices.
+- Opening several files from Explorer at once no longer drops some of them.
+- Damaged or hand-edited project files no longer crash QuickCut.
+- If encoder detection fails, QuickCut says so and exports with the software encoder instead of waiting forever.
+- Background music that doesn't loop fades out at its own end, not over silence later on.
+- Moving a project folder keeps its background music.
+- Scrolling over a hidden layer zooms the video instead of resizing the layer; dragging a layer's corner handle past its centre no longer shrinks it to nothing; nudging a clip in the player now counts as an edit you can undo.
+- The blurred background follows clip rotation and flips in the player.
+- "Loop selection" loops untrimmed clips, preview files are cleaned up, and the Convert window scrolls when it has many files.
+- File names with `&` or `<` show correctly in dialogs, and the frame-rate box rejects values like `24_0`.
+
 ## [0.5.0] - 2026-11-25
 
 ### Explorer
